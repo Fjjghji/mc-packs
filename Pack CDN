@@ -1,0 +1,112 @@
+name: Pack CDN
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process Resource Packs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: packs
+        run: |
+          python3 - << 'PY'
+          import json, os, re, shutil, subprocess, tempfile, urllib.request, zipfile
+
+          token = os.environ['GH_TOKEN']
+          repo = os.environ['REPO']
+          tag = os.environ['TAG']
+          uuid_zip = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.zip$', re.I)
+
+          def api(method, url):
+              req = urllib.request.Request(url, method=method, headers={
+                  'Authorization': f'Bearer {token}',
+                  'Accept': 'application/vnd.github+json',
+                  'User-Agent': 'pack-action',
+              })
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  b = r.read().decode()
+                  return json.loads(b) if b else {}
+
+          def load_json(path):
+              raw = open(path, 'r', encoding='utf-8-sig').read()
+              clean = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m.group(1) or '', raw, flags=re.S)
+              return json.loads(re.sub(r',\s*([}\]])', r'\1', clean))
+
+          rel = api('GET', f'https://api.github.com/repos/{repo}/releases/tags/{tag}')
+          rel_id = rel['id']
+          assets = rel.get('assets', [])
+          existing = {a['name'].lower(): a['id'] for a in assets}
+
+          todo = [a for a in assets if not uuid_zip.match(a['name'])
+                  and a['name'].lower().endswith(('.mcaddon', '.mcpack', '.zip'))]
+          if not todo:
+              print('No new packs to process.')
+              raise SystemExit(0)
+
+          for asset in todo:
+              tmp = tempfile.mkdtemp(prefix='rp_')
+              try:
+                  in_file = os.path.join(tmp, 'in.zip')
+                  subprocess.check_call([
+                      'curl', '-Lf', '-H', f'Authorization: Bearer {token}',
+                      '-H', 'Accept: application/octet-stream',
+                      f'https://api.github.com/repos/{repo}/releases/assets/{asset["id"]}',
+                      '-o', in_file
+                  ])
+                  ext = os.path.join(tmp, 'ext')
+                  with zipfile.ZipFile(in_file) as zf:
+                      zf.extractall(ext)
+                  for _ in range(2):
+                      nested = [os.path.join(r, f) for r, _, fs in os.walk(ext)
+                                for f in fs if f.lower().endswith(('.mcpack', '.zip'))]
+                      if not nested:
+                          break
+                      for nf in nested:
+                          with zipfile.ZipFile(nf) as zf:
+                              zf.extractall(nf + '_d')
+                          os.remove(nf)
+
+                  uploaded = 0
+                  for r, _, fs in os.walk(ext):
+                      if '__MACOSX' in r or 'manifest.json' not in fs:
+                          continue
+                      m = load_json(os.path.join(r, 'manifest.json'))
+                      if not any(mod.get('type') == 'resources' for mod in m.get('modules', [])):
+                          continue
+                      uid = m['header']['uuid'].strip().lower()
+                      out_name = f'{uid}.zip'
+                      out_zip = os.path.join(tmp, out_name)
+                      with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                          for pr, _, pfs in os.walk(r):
+                              for pf in pfs:
+                                  full = os.path.join(pr, pf)
+                                  zf.write(full, os.path.join('pack', os.path.relpath(full, r)))
+                      if out_name in existing:
+                          api('DELETE', f'https://api.github.com/repos/{repo}/releases/assets/{existing[out_name]}')
+                      subprocess.check_call([
+                          'curl', '-f', '-X', 'POST',
+                          '-H', f'Authorization: Bearer {token}',
+                          '-H', 'Accept: application/vnd.github+json',
+                          '-H', 'Content-Type: application/zip',
+                          '--data-binary', f'@{out_zip}',
+                          '-o', '/dev/null',
+                          f'https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets?name={out_name}'
+                      ])
+                      os.remove(out_zip)
+                      uploaded += 1
+                      print('Uploaded:', out_name)
+
+                  if uploaded > 0:
+                      api('DELETE', f'https://api.github.com/repos/{repo}/releases/assets/{asset["id"]}')
+                      print('Removed raw asset:', asset['name'])
+              finally:
+                  shutil.rmtree(tmp, ignore_errors=True)
+          PY
